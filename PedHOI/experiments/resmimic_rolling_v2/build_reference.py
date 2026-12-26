@@ -11,7 +11,14 @@ from scipy.interpolate import CubicSpline,PchipInterpolator
 from scipy.integrate import cumulative_trapezoid
 from scipy.spatial.transform import Rotation as R
 OUT=Path(__file__).resolve().parent
-MODEL='/home/robotennis2025/SJTU-BipedGo2w/GMR/assets/unitree_go2w/go2w.xml'
+MODEL=str(OUT.parents[2]/'GMR/assets/unitree_go2w/go2w.xml')
+
+def full_mass_matrix(model, data, matrix):
+ if mujoco.__version__.split('.')[:2] and tuple(map(int,mujoco.__version__.split('.')[:2])) >= (3, 12):
+  mujoco.mj_fullM(model,data,matrix)
+ else:
+  mujoco.mj_fullM(model,matrix,data.qM)
+
 RADIUS=.086
 
 def velocities(m,q,dt):

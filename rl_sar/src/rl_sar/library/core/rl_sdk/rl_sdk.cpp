@@ -5,6 +5,8 @@
 
 #include "rl_sdk.hpp"
 
+#include <cmath>
+
 void RL::StateController(const RobotState<float>* state, RobotCommand<float>* command)
 {
     auto updateState = [&](std::shared_ptr<FSMState> statePtr)
@@ -64,6 +66,28 @@ void RL::StateController(const RobotState<float>* state, RobotCommand<float>* co
 std::vector<float> RL::ComputeObservation()
 {
     std::vector<std::vector<float>> obs_list;
+    std::vector<float> tracking_dof_pos = this->obs.dof_pos;
+    // Wheels are continuous joints, so their absolute angle is meaningless and grows as the robot drives.
+    // Policies trained with wheel-masked observations (robot_lab style; whole_body_tracking default since
+    // 2026-12-19) see 0 for every wheel joint position: set mask_wheel_position_obs: true for them.
+    // Older policies were trained on raw wheel angles and keep the previous behaviour below.
+    const bool mask_wheel_position = this->params.Get<bool>("mask_wheel_position_obs", false);
+    const std::vector<int> wheel_indices = this->params.Get<std::vector<int>>("wheel_indices");
+    const auto zero_wheel_positions = [&](std::vector<float> &values, size_t offset)
+    {
+        for (int wheel_index : wheel_indices)
+        {
+            values[offset + wheel_index] = 0.0f;
+        }
+    };
+    if (this->hoi_motion_loader && !mask_wheel_position)
+    {
+        const float wheel_position_period = this->params.Get<float>("wheel_position_period");
+        for (int wheel_index : this->params.Get<std::vector<int>>("wheel_indices"))
+        {
+            tracking_dof_pos[wheel_index] = std::remainder(tracking_dof_pos[wheel_index], wheel_position_period);
+        }
+    }
 
     for (const std::string &observation : this->params.Get<std::vector<std::string>>("observations"))
     {
@@ -139,6 +163,10 @@ std::vector<float> RL::ComputeObservation()
             else
             {
                 motion_cmd.resize(this->params.Get<int>("num_of_dofs") * 2, 0.0f);
+            }
+            if (mask_wheel_position)
+            {
+                zero_wheel_positions(motion_cmd, 0);  // first half is the reference joint_pos
             }
             obs_list.push_back(motion_cmd);
         }
@@ -286,7 +314,11 @@ std::vector<float> RL::ComputeObservation()
             {
                 for (float time : times)
                 {
-                    const auto position_delta = this->hoi_motion_loader->GetFutureJointPos(time) - this->obs.dof_pos;
+                    auto position_delta = this->hoi_motion_loader->GetFutureJointPos(time) - tracking_dof_pos;
+                    if (mask_wheel_position)
+                    {
+                        zero_wheel_positions(position_delta, 0);
+                    }
                     values.insert(values.end(), position_delta.begin(), position_delta.end());
                 }
             }
@@ -311,7 +343,12 @@ std::vector<float> RL::ComputeObservation()
         }
         else if (observation == "whole_body_tracking/joint_pos")
         {
-            obs_list.push_back(this->obs.dof_pos - this->params.Get<std::vector<float>>("default_dof_pos"));
+            std::vector<float> joint_pos_rel = tracking_dof_pos - this->params.Get<std::vector<float>>("default_dof_pos");
+            if (mask_wheel_position)
+            {
+                zero_wheel_positions(joint_pos_rel, 0);
+            }
+            obs_list.push_back(joint_pos_rel);
         }
         else if (observation == "whole_body_tracking/joint_vel")
         {

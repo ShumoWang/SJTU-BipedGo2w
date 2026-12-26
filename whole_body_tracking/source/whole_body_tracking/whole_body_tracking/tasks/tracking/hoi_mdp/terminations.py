@@ -12,7 +12,7 @@ from isaaclab.assets import Articulation, RigidObject
 from isaaclab.managers import SceneEntityCfg
 
 from whole_body_tracking.tasks.tracking.hoi_mdp.commands import MotionCommand
-from whole_body_tracking.tasks.tracking.hoi_mdp.rewards import _get_body_indexes, object_point_cloud_distance
+from whole_body_tracking.tasks.tracking.hoi_mdp.rewards import _get_body_indexes
 
 
 def bad_anchor_pos(env: ManagerBasedRLEnv, command_name: str, threshold: float) -> torch.Tensor:
@@ -31,9 +31,9 @@ def bad_anchor_ori(
     asset: RigidObject | Articulation = env.scene[asset_cfg.name]
 
     command: MotionCommand = env.command_manager.get_term(command_name)
-    motion_projected_gravity_b = math_utils.quat_rotate_inverse(command.anchor_quat_w, asset.data.GRAVITY_VEC_W)
+    motion_projected_gravity_b = math_utils.quat_apply_inverse(command.anchor_quat_w, asset.data.GRAVITY_VEC_W)
 
-    robot_projected_gravity_b = math_utils.quat_rotate_inverse(command.robot_anchor_quat_w, asset.data.GRAVITY_VEC_W)
+    robot_projected_gravity_b = math_utils.quat_apply_inverse(command.robot_anchor_quat_w, asset.data.GRAVITY_VEC_W)
 
     return (motion_projected_gravity_b[:, 2] - robot_projected_gravity_b[:, 2]).abs() > threshold
 
@@ -58,31 +58,32 @@ def bad_motion_body_pos_z_only(
     return torch.any(error > threshold, dim=-1)
 
 
-def object_far(
-    env: ManagerBasedRLEnv, command_name: str, asset_name: str = "CarryCube", threshold: float = 1.0
-) -> torch.Tensor:
-    return object_point_cloud_distance(env, command_name, asset_name) > threshold
+def object_far(env: ManagerBasedRLEnv, command_name: str, threshold: float) -> torch.Tensor:
+    """Check world-space box center error and record this step before success is evaluated."""
+    command: MotionCommand = env.command_manager.get_term(command_name)
+    return command.record_object_tracking_step() > threshold
 
 
+def object_ori_far(env: ManagerBasedRLEnv, command_name: str, threshold: float) -> torch.Tensor:
+    """Box orientation error (rad, world frame) above threshold, e.g. a box that turned over in the grip."""
+    command: MotionCommand = env.command_manager.get_term(command_name)
+    return math_utils.quat_error_magnitude(command.box.data.root_quat_w, command.object_quat_w) > threshold
 
 def task_success(
     env: ManagerBasedRLEnv,
     command_name: str,
     object_threshold: float = 0.05,
 ) -> torch.Tensor:
-    """Episode succeeds if it reaches the time limit without failure
-    and the object is close to its reference pose.
-    """
+    """Check the episode's mean world-space box center error at its time limit."""
 
     # Only judge success at the end of an episode.
     reached_episode_end = env.episode_length_buf >= env.max_episode_length
 
-    # This function must be configured after all failure termination terms.
+    # Configure after all failure terms, including object_far, which records the final sample.
     no_failure = ~env.termination_manager.terminated
 
     command: MotionCommand = env.command_manager.get_term(command_name)
-    mean_distance = command.error_object_pos / command.object_error_count.clamp(min=1)
-    object_close = mean_distance < object_threshold
+    object_close = (command.object_error_count > 0) & (command.mean_object_position_error <= object_threshold)
     return reached_episode_end & no_failure & object_close
 
 

@@ -43,6 +43,10 @@ go2w/whole_body_tracking:
                  0.235, 0.235, 0.235, 0.235,
                  10.0, 10.0, 10.0, 10.0]
   wheel_indices: [12, 13, 14, 15]
+  wheel_position_period: 12.566370614359172
+  # true for policies trained with wheel-masked joint-position observations (whole_body_tracking since 2026-12-19);
+  # false for older policies, which saw raw wheel angles (wheel_position_period is only used then)
+  mask_wheel_position_obs: false
   torque_limits: [23.5, 23.5, 23.5, 23.5,
                   23.5, 23.5, 23.5, 23.5,
                   23.5, 23.5, 23.5, 23.5,

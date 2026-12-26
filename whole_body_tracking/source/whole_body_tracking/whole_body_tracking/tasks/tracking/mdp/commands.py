@@ -280,6 +280,19 @@ class MotionCommand(CommandTerm):
             env_ids=env_ids,
         )
 
+        # Terminations can run before the first command update after reset.
+        # Populate the current frame's body targets without advancing time_steps.
+        anchor_pos = self.anchor_pos_w[env_ids, None, :]
+        anchor_quat = self.anchor_quat_w[env_ids]
+        reset_anchor_pos = root_pos[env_ids, None, :].clone()
+        reset_anchor_pos[..., 2] = anchor_pos[..., 2]
+        delta_yaw = yaw_quat(quat_mul(root_ori[env_ids], quat_inv(anchor_quat)))
+        delta_yaw = delta_yaw[:, None, :].expand(-1, len(self.cfg.body_names), -1)
+        self.body_quat_relative_w[env_ids] = quat_mul(delta_yaw, self.body_quat_w[env_ids])
+        self.body_pos_relative_w[env_ids] = reset_anchor_pos + quat_apply(
+            delta_yaw, self.body_pos_w[env_ids] - anchor_pos
+        )
+
     def _update_command(self):
         self.time_steps += 1
         env_ids = torch.where(self.time_steps >= self.motion.time_step_total)[0]

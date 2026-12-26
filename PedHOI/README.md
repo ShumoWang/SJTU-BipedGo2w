@@ -192,3 +192,61 @@ python PedHOI/tests/check_isaac_replay.py \
 本机 Isaac Lab 2.3 环境已完成整段视频的 97 帧核验及全部 3073 个原始帧核验；刚体位置误差小于 1 微米，根/箱体姿态误差小于 0.001°。结果仅验证运动学一致性，不验证接触力与负载平衡。若要审计每个 120 Hz 原始帧，可不录视频，使用 `--audit_only`，再执行同一检查命令。
 
 旧转换链路的已知问题：`pedhoi_to_npz.py` 默认输入 30 Hz（本数据需要显式 120），其输出路径硬编码且忽略 `--output_file`；旧 replay 分支不绘制物体。本次直接回放绕过这些问题，没有改变训练数据转换器。
+
+## 从 OmniRetarget 轨迹检测地面搬放阶段
+
+在 PedHOI 目录运行，输入可为一条或多条 `*_original.npz`：
+
+```bash
+python -m pedhoi.detect_phases \
+  /path/to/OmniRetarget_Dataset/robot-object/sub16_largebox_010_original.npz \
+  /path/to/OmniRetarget_Dataset/robot-object/sub3_largebox_003_original.npz \
+  --box-mesh /path/to/OmniRetarget_Dataset/models/largebox/largebox.obj
+```
+
+可以用 `--output` 将 JSON 写入文件。输出事件是 `grasp`（夹持）、
+`liftoff`（离地）、`touchdown`（落地）和 `release`（松手），均使用
+从零开始的源帧号及 `frame / fps` 秒数，不受目标轨迹重采样影响。
+`airborne_runs_frames` 中的区间左闭右开。地面默认在世界坐标 Z=0，
+也可显式传入 `--ground-z`。
+
+箱底高度取姿态变换后的网格最低点。夹持和松手由两侧手腕在箱体坐标系中的
+距离与相对运动估计。状态 `detected` 表示四个事件通过启发式检查，
+`review` 表示存在弱证据或缺失事件，`unsupported` 表示动作不符合
+当前单次地面搬放模型（例如高位起落或无明显抬升）。缺失事件为 `null`。
+这些事件是运动学估计。完整的 `pedhoi.run` 也会运行检测器，并先将结果保存
+到输出目录的 `phases.json`。只有 `detected` 的结果会进入重定向。
+夹持到离地之间逐渐闭合，落地到松手之间逐渐张开。物体的地面支撑切换和
+验收的双侧接触窗口使用检测到的离地与落地时刻。
+
+在当前工作区的 PedHOI 目录用安装了依赖的环境运行。缺省配置使用本地
+OMOMO test split。其他序列使用 `--raw-omomo` 指向包含该序列的 split，
+并用 `--original` 提供对应的 OmniRetarget 文件：
+
+```bash
+python -m pedhoi.run \
+  --original ../../OmniRetarget_Dataset/robot-object/sub3_largebox_003_original.npz \
+  --raw-omomo ../../data/train_diffusion_manip_seq_joints24.p \
+  --skip-render --resume
+```
+
+默认输出到 `runs/ground_carry/<sequence_id>/`，也可用 `--output` 指定。
+查看 `acceptance.json` 和 `episode.npz` 的 `kinematic_reference_ready`；
+未通过验收的导出仍保留用于诊断。此流程还需要对应的 OMOMO SMPL-X 输入。
+
+后腿解析 IK 如果超出关节限位，会在保留后轮轴心的条件下重新计算机身偏移
+和高度，随后补偿轮角。`ground_seed/report.json` 记录修正帧数。夹持前如果
+箱体与底盘或后腿发生穿透，求解器会尝试让机身更早对准夹持朝向，并相应
+补偿左右后轮的滚动量。`retarget_report.json` 记录是否触发以及前后穿透量。
+最终验收会独立检查整段轨迹的限位、滚动、夹持间隙及穿透。
+
+松手后发生同类碰撞时，求解器也会搜索安全的转向轨迹。优先只调整松手后
+的朝向；如果仍有碰撞，再尝试从箱子落地后保持放置时的朝向。两种方案均保留
+后轮轴心路径和箱子的静止放置姿态，并补偿轮角。`departure_heading_repair`
+记录选中的调整时段和穿透量。
+
+如果夹持前只对齐到夹持朝向仍有碰撞，会再尝试提前对齐到离地朝向。
+离地和落地的箱体朝向也会在求解前做双侧接触检查。初始朝向不满足
+侧面法向、接触间隙和穿透余量时，会按固定比例尝试朝底盘方向旋转，
+选择第一个满足条件的候选。选择结果记在 `pickup_box_heading` 和
+`placement_box_heading`；放置朝向一旦选定，落地后固定。

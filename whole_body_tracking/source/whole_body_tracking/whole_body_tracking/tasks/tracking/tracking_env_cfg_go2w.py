@@ -189,6 +189,41 @@ class EventCfg:
         },
     )
 
+    # ---- robot_lab-style dynamics randomization ----
+    base_mass = EventTerm(
+        func=mdp.randomize_rigid_body_mass,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names="base_link"),
+            "mass_distribution_params": (-0.5, 1.0),
+            "operation": "add",
+            "recompute_inertia": True,
+        },
+    )
+
+    link_masses = EventTerm(
+        func=mdp.randomize_rigid_body_mass,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names="^(?!base_link$).*"),
+            "mass_distribution_params": (0.7, 1.3),
+            "operation": "scale",
+            "recompute_inertia": True,
+        },
+    )
+
+    actuator_gains = EventTerm(
+        func=mdp.randomize_actuator_gains,
+        mode="reset",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", joint_names=".*"),
+            "stiffness_distribution_params": (0.8, 1.25),
+            "damping_distribution_params": (0.8, 1.25),
+            "operation": "scale",
+            "distribution": "uniform",
+        },
+    )
+
     # interval
     push_robot = EventTerm(
         func=mdp.push_by_setting_velocity,
@@ -238,6 +273,19 @@ class RewardsCfg:
         params={"command_name": "motion", "std": 3.14},
     )
     action_rate_l2 = RewTerm(func=mdp.action_rate_l2, weight=-1e-1)
+    # Penalize only torque saturation: the part of the PD torque demand that is clipped at the effort limit.
+    torque_saturation = RewTerm(
+        func=mdp.torque_saturation,
+        weight=-0.01,
+        params={"asset_cfg": SceneEntityCfg("robot", joint_names=".*")},
+    )
+    # Penalize sustained torque near the limit on the legs (e.g. front hips clamped at 23.5 Nm while
+    # carrying): zero below 60% of the limit, 1 per joint held at the limit.
+    torque_near_limit = RewTerm(
+        func=mdp.torque_near_limit,
+        weight=-0.25,
+        params={"ratio": 0.6, "asset_cfg": SceneEntityCfg("robot", joint_names=[".*_(hip|thigh|calf)_joint"])},
+    )
     joint_limit = RewTerm(
         func=mdp.joint_pos_limits,
         weight=-10.0,
@@ -322,7 +370,7 @@ class TrackingEnvCfg(ManagerBasedRLEnvCfg):
         """Post initialization."""
         # general settings
         self.decimation = 4
-        self.episode_length_s = 10.0
+        self.episode_length_s = 25.0
         # simulation settings
         self.sim.dt = 0.005
         self.sim.render_interval = self.decimation
@@ -332,3 +380,7 @@ class TrackingEnvCfg(ManagerBasedRLEnvCfg):
         self.viewer.eye = (1.5, 1.5, 1.5)
         self.viewer.origin_type = "asset_root"
         self.viewer.asset_name = "robot"
+        # wheel joint angles are zeroed in all joint-position observations (see mdp.WHEEL_JOINT_NAMES)
+        if mdp.wheel_pos_obs_masked():
+            for group in (self.observations.policy, self.observations.critic):
+                mdp.mask_wheel_pos_terms(group)

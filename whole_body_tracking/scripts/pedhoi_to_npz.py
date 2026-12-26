@@ -10,6 +10,8 @@
 """Launch Isaac Sim Simulator first."""
 
 import argparse
+import json
+from pathlib import Path
 import numpy as np
 import pickle
 
@@ -25,7 +27,10 @@ class NumpyCompatUnpickler(pickle.Unpickler):
 
 # add argparse arguments
 parser = argparse.ArgumentParser(description="Replay motion from pkl file and output to npz file.")
-parser.add_argument("--input_file", type=str, required=True, help="The path to the input motion pkl file.")
+inputs = parser.add_mutually_exclusive_group(required=True)
+inputs.add_argument("--input_file", type=str, help="The input PedHOI episode.npz.")
+inputs.add_argument("--batch_summary", type=Path, help="PedHOI summary.json listing exported episodes.")
+parser.add_argument("--output_dir", type=Path, help="Output directory for batch conversion.")
 parser.add_argument("--input_fps", type=int, default=30, help="The fps of the input motion.")
 parser.add_argument(
     "--frame_range",
@@ -54,10 +59,18 @@ parser.add_argument("--output_fps", type=int, default=50, help="The fps of the o
 AppLauncher.add_app_launcher_args(parser)
 # parse the arguments
 args_cli = parser.parse_args()
+if args_cli.batch_summary and (not args_cli.output_dir or args_cli.output_name or args_cli.frame_range):
+    parser.error("--batch_summary requires --output_dir and cannot use --output_name or --frame_range.")
 
 # launch omniverse app
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
+
+from isaacsim.core.utils.extensions import enable_extension
+
+# The MJCF importer is not loaded automatically by the headless app profile.
+# It must be enabled before IsaacLab constructs the Go2W MjcfConverter.
+enable_extension("isaacsim.asset.importer.mjcf")
 
 """Rest everything follows."""
 
@@ -298,12 +311,12 @@ class MotionLoader:
         return state, reset_flag
 
 
-def run_simulator(sim: sim_utils.SimulationContext, scene: InteractiveScene, joint_names: list[str]):
+def run_simulator(sim, scene, joint_names, input_file, input_fps, output_file, artifact_name=None):
     """Runs the simulation loop."""
     # Load motion
     motion = MotionLoader(
-        motion_file=args_cli.input_file,
-        input_fps=args_cli.input_fps,
+        motion_file=str(input_file),
+        input_fps=input_fps,
         output_fps=args_cli.output_fps,
         device=sim.device,
         frame_range=args_cli.frame_range,
@@ -412,17 +425,18 @@ def run_simulator(sim: sim_utils.SimulationContext, scene: InteractiveScene, joi
             ):
                 log[k] = np.stack(log[k], axis=0)
 
-            COLLECTION = args_cli.output_name
-            np.savez(f"/home/shumowang/Desktop/mimic_ws/whole_body_tracking/motions/{COLLECTION}.npz", **log)
+            output_file.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(output_file, **log)
+            print(f"[INFO]: Converted {input_file} -> {output_file}", flush=True)
 
-            import wandb
+            if artifact_name:
+                import wandb
 
-            run = wandb.init(project="pedhoi_to_npz", name=COLLECTION)
-            print(f"[INFO]: Logging motion to wandb: {COLLECTION}")
-            REGISTRY = "motions"
-            logged_artifact = run.log_artifact(artifact_or_path=f"/home/shumowang/Desktop/mimic_ws/whole_body_tracking/motions/{COLLECTION}.npz", name=COLLECTION, type=REGISTRY)
-            run.link_artifact(artifact=logged_artifact, target_path=f"wandb-registry-{REGISTRY}/{COLLECTION}")
-            print(f"[INFO]: Motion saved to wandb registry: {REGISTRY}/{COLLECTION}")
+                with wandb.init(project="pedhoi_to_npz", name=artifact_name) as run:
+                    artifact = run.log_artifact(str(output_file), name=artifact_name, type="motions")
+                    run.link_artifact(artifact=artifact, target_path=f"wandb-registry-motions/{artifact_name}")
+            return
+    raise RuntimeError(f"Simulation stopped before converting {input_file}.")
 
 
 def main():
@@ -439,10 +453,7 @@ def main():
     # Now we are ready!
     print("[INFO]: Setup complete...")
     # Run the simulator
-    run_simulator(
-        sim,
-        scene,
-        joint_names=[
+    joint_names = [
             "FL_hip_joint",
             "FL_thigh_joint",
             "FL_calf_joint",
@@ -459,13 +470,28 @@ def main():
             "RR_thigh_joint",
             "RR_calf_joint",
             "RR_wheel_joint",
-        ],
-    )
+    ]
+    if args_cli.batch_summary:
+        rows = json.loads(args_cli.batch_summary.read_text())["sequences"]
+        for row in rows:
+            if not row.get("episode"):
+                continue
+            source = Path(row["episode"])
+            with np.load(source, allow_pickle=False) as episode:
+                fps = float(episode["fps"].item())
+            output = args_cli.output_dir / row["status"] / f"{row['sequence_id']}.npz"
+            run_simulator(sim, scene, joint_names, source, fps, output)
+    else:
+        output = Path(args_cli.output_file)
+        if args_cli.output_name and output == Path("./motions/motion.npz"):
+            output = output.with_name(f"{args_cli.output_name}.npz")
+        run_simulator(sim, scene, joint_names, args_cli.input_file, args_cli.input_fps, output, args_cli.output_name)
     
 
 
 if __name__ == "__main__":
     # run the main function
-    main()
-    # close sim app
-    simulation_app.close()
+    try:
+        main()
+    finally:
+        simulation_app.close()

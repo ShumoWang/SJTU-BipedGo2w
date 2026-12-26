@@ -179,6 +179,11 @@ RL_Sim::RL_Sim(int argc, char **argv)
     this->InitOutputs();
     this->InitControl();
 
+    if (const char* auto_hoi = std::getenv("RL_SAR_AUTO_HOI"); auto_hoi && std::string(auto_hoi) == "1")
+    {
+        this->fsm.RequestStateChange("RLFSMStateRLWholeBodyTrackingHOI");
+    }
+
     // loop
     this->loop_control = std::make_shared<LoopFunc>("loop_control", this->params.Get<float>("dt"), std::bind(&RL_Sim::RobotControl, this));
     this->loop_rl = std::make_shared<LoopFunc>("loop_rl", this->params.Get<float>("dt") * this->params.Get<int>("decimation"), std::bind(&RL_Sim::RunModel, this));

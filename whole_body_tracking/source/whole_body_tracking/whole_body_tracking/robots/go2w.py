@@ -48,8 +48,19 @@ UNITREE_GO2W_CFG = ArticulationCfg(
     soft_joint_pos_limit_factor=0.9,
     actuators={
         "legs": ImplicitActuatorCfg(
-            joint_names_expr=[".*_(hip|thigh|calf)_joint"],
+            joint_names_expr=[".*_(hip|thigh)_joint"],
             effort_limit_sim=23.5,
+            velocity_limit_sim=30.0,
+            stiffness=25.0,
+            damping=0.5,
+            friction=0.0,
+        ),
+        # The calf drives through an extra reduction stage, so its torque limit is higher than hip/thigh.
+        # 35.55 Nm is the go2w_description URDF limit (23.7 Nm x 1.5); Unitree lists ~45 Nm for the
+        # largest joint (23.7 x ~1.92), so 35.55 keeps margin below the peak.
+        "calves": ImplicitActuatorCfg(
+            joint_names_expr=[".*_calf_joint"],
+            effort_limit_sim=35.55,
             velocity_limit_sim=30.0,
             stiffness=25.0,
             damping=0.5,

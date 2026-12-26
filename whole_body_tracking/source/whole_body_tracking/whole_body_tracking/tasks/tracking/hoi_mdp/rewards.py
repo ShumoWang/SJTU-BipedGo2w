@@ -5,8 +5,7 @@ from typing import TYPE_CHECKING
 
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.sensors import ContactSensor
-from isaaclab.utils.math import quat_error_magnitude, matrix_from_quat
-from isaaclab.assets import RigidObject
+from isaaclab.utils.math import quat_apply_inverse, quat_error_magnitude
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -82,77 +81,19 @@ def feet_contact_time(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, thresh
     return reward
 
 
-def _box_surface_points_local(
-    env: ManagerBasedRLEnv,
-    asset_name: str,
-    num_points: int = 1024,
-    seed: int = 2024,
-) -> torch.Tensor:
-    """Return a cached, area-uniform point sample on a cuboid's surface."""
-    box_cfg = getattr(env.cfg.scene, asset_name, None)
-    size = tuple(getattr(getattr(box_cfg, "spawn", None), "size", (0.24, 0.32, 0.26)))
-    device = env.scene[asset_name].device
-    cache_key = (asset_name, size, num_points, seed, str(device))
-
-    cache = getattr(env, "_hoi_surface_point_cache", None)
-    if cache is None:
-        cache = {}
-        env._hoi_surface_point_cache = cache
-    if cache_key in cache:
-        return cache[cache_key]
-
-    # Pick faces proportional to their surface area, then sample uniformly on each face.
-    size_cpu = torch.tensor(size, dtype=torch.float32)
-    half_size = size_cpu * 0.5
-    x, y, z = size_cpu.tolist()
-    face_areas = torch.tensor([y * z, y * z, x * z, x * z, x * y, x * y])
-    face_probabilities = face_areas / face_areas.sum()
-
-    generator = torch.Generator(device="cpu").manual_seed(seed)
-    face_ids = torch.multinomial(face_probabilities, num_points, replacement=True, generator=generator)
-    points = (torch.rand((num_points, 3), generator=generator) * 2.0 - 1.0) * half_size
-    point_ids = torch.arange(num_points)
-    axes = torch.div(face_ids, 2, rounding_mode="floor")
-    signs = torch.where(face_ids % 2 == 0, -1.0, 1.0)
-    points[point_ids, axes] = signs * half_size[axes]
-
-    points = points.to(device=device, dtype=env.scene[asset_name].data.root_pos_w.dtype)
-    cache[cache_key] = points
-    return points
-
-
-def _box_surface_points_w(
-    points_local: torch.Tensor, pos_w: torch.Tensor, quat_w: torch.Tensor
-) -> torch.Tensor:
-    """Transform shared cuboid-local points into world coordinates for each environment."""
-    rotation_w = matrix_from_quat(quat_w)
-    points_w = torch.matmul(points_local.unsqueeze(0), rotation_w.transpose(-1, -2))
-    return points_w + pos_w.unsqueeze(1)
-
-
-def object_point_cloud_distance(
-        env: ManagerBasedRLEnv,
-        command_name: str,
-        asset_name: str = "CarryCube",
-        num_points: int = 1024,
-        seed: int = 2024,
-) -> torch.Tensor:
-    """Mean corresponding-surface-point distance between simulated and reference cuboids."""
-    box: RigidObject = env.scene[asset_name]
+def object_position_error_exp(env: ManagerBasedRLEnv, command_name: str, std: float) -> torch.Tensor:
+    """Track the two box centers expressed in the actual robot root frame."""
     command: MotionCommand = env.command_manager.get_term(command_name)
-    points_local = _box_surface_points_local(env, asset_name, num_points, seed)
-    box_points_w = _box_surface_points_w(
-        points_local, box.data.root_pos_w, box.data.root_quat_w
-    )
-    reference_points_w = _box_surface_points_w(
-        points_local, command.object_pos_w, command.object_quat_w
-    )
-    return torch.linalg.vector_norm(box_points_w - reference_points_w, dim=-1).mean(dim=-1)
+    robot_pos_w = command.robot.data.root_pos_w
+    robot_quat_w = command.robot.data.root_quat_w
+    actual_pos_b = quat_apply_inverse(robot_quat_w, command.box.data.root_pos_w - robot_pos_w)
+    reference_pos_b = quat_apply_inverse(robot_quat_w, command.object_pos_w - robot_pos_w)
+    squared_error = (actual_pos_b - reference_pos_b).square().sum(dim=-1)
+    return torch.exp(-squared_error / std**2)
 
 
-def point_cloud_distance_exp(
-        env: ManagerBasedRLEnv,
-        command_name: str,
-        asset_name: str = "CarryCube"
-) -> torch.Tensor:
-    return torch.exp(-object_point_cloud_distance(env, command_name, asset_name) * 10)
+def object_orientation_error_exp(env: ManagerBasedRLEnv, command_name: str, std: float) -> torch.Tensor:
+    """Track the box orientation (world frame), so a box that turns over in the grip is penalized."""
+    command: MotionCommand = env.command_manager.get_term(command_name)
+    error = quat_error_magnitude(command.box.data.root_quat_w, command.object_quat_w)
+    return torch.exp(-error.square() / std**2)

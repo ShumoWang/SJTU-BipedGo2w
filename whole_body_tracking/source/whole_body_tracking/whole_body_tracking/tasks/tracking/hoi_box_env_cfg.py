@@ -81,27 +81,13 @@ class MySceneCfg(InteractiveSceneCfg):
                 mass_props=sim_utils.MassPropertiesCfg(mass=2.0),
                 collision_props=sim_utils.CollisionPropertiesCfg(),
                 physics_material=sim_utils.RigidBodyMaterialCfg(
-                    static_friction=2.0,
-                    dynamic_friction=2.0,
+                    static_friction=0.6,
+                    dynamic_friction=0.4,
                     restitution=0.0,
                 ),
                 visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.8, 0.1, 0.1)),
             ),
         )
-    left_box_contact = ContactSensorCfg(
-        prim_path="{ENV_REGEX_NS}/Robot/base_link/FL_wheel_link",
-        filter_prim_paths_expr=["{ENV_REGEX_NS}/CarryCube"],
-        history_length=3,
-        track_air_time=True,
-        force_threshold=1.0,
-    )
-    right_box_contact = ContactSensorCfg(
-        prim_path="{ENV_REGEX_NS}/Robot/base_link/FR_wheel_link",
-        filter_prim_paths_expr=["{ENV_REGEX_NS}/CarryCube"],
-        history_length=3,
-        track_air_time=True,
-        force_threshold=1.0,
-    )
 
 
 ##
@@ -128,6 +114,8 @@ class CommandsCfg:
         },
         velocity_range=VELOCITY_RANGE,
         joint_position_range=(-0.1, 0.1),
+        # Misplace a resting box at reset (chained carries put the box down a few cm off the next reference).
+        object_pose_range={"x": (-0.06, 0.06), "y": (-0.06, 0.06), "yaw": (-0.17, 0.17)},
     )
 
 
@@ -136,6 +124,7 @@ class ActionsCfg:
     """Action specifications for the MDP."""
 
     joint_pos = mdp.JointPositionActionCfg(asset_name="robot", joint_names=[".*"], use_default_offset=True)
+    wheel_vel = mdp.JointVelocityActionCfg(asset_name="robot", joint_names=[".*_wheel_joint"], use_default_offset=False, scale=10)
 
 
 @configclass
@@ -225,6 +214,8 @@ class ObservationsCfg:
 class EventCfg:
     """Configuration for events."""
 
+    box_friction_curriculum: EventTerm | None = None
+
     # startup
     physics_material = EventTerm(
         func=mdp.randomize_rigid_body_material,
@@ -257,6 +248,52 @@ class EventCfg:
         },
     )
 
+    # ---- robot_lab-style dynamics randomization ----
+    base_mass = EventTerm(
+        func=mdp.randomize_rigid_body_mass,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names="base_link"),
+            "mass_distribution_params": (-0.5, 1.0),
+            "operation": "add",
+            "recompute_inertia": True,
+        },
+    )
+
+    link_masses = EventTerm(
+        func=mdp.randomize_rigid_body_mass,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names="^(?!base_link$).*"),
+            "mass_distribution_params": (0.7, 1.3),
+            "operation": "scale",
+            "recompute_inertia": True,
+        },
+    )
+
+    actuator_gains = EventTerm(
+        func=mdp.randomize_actuator_gains,
+        mode="reset",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", joint_names=".*"),
+            "stiffness_distribution_params": (0.8, 1.25),
+            "damping_distribution_params": (0.8, 1.25),
+            "operation": "scale",
+            "distribution": "uniform",
+        },
+    )
+
+    box_mass = EventTerm(
+        func=mdp.randomize_rigid_body_mass,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("CarryCube"),
+            "mass_distribution_params": (1.5, 2.5),  # nominal 2.0 kg
+            "operation": "abs",
+            "recompute_inertia": True,
+        },
+    )
+
     # interval
     push_robot = EventTerm(
         func=mdp.push_by_setting_velocity,
@@ -272,6 +309,8 @@ class EventCfg:
         is_global_time=True,
         params={"asset_name": "CarryCube", "command_name": "motion"},
     )
+
+
 
 
 @configclass
@@ -314,6 +353,19 @@ class RewardsCfg:
         params={"command_name": "motion", "std": 3.14},
     )
     action_rate_l2 = RewTerm(func=mdp.action_rate_l2, weight=-1e-1)
+    # Penalize only torque saturation: the part of the PD torque demand that is clipped at the effort limit.
+    torque_saturation = RewTerm(
+        func=mdp.torque_saturation,
+        weight=-0.01,
+        params={"asset_cfg": SceneEntityCfg("robot", joint_names=".*")},
+    )
+    # Penalize sustained torque near the limit on the legs (e.g. front hips clamped at 23.5 Nm while
+    # carrying): zero below 60% of the limit, 1 per joint held at the limit.
+    torque_near_limit = RewTerm(
+        func=mdp.torque_near_limit,
+        weight=-0.25,
+        params={"ratio": 0.6, "asset_cfg": SceneEntityCfg("robot", joint_names=[".*_(hip|thigh|calf)_joint"])},
+    )
     joint_limit = RewTerm(
         func=mdp.joint_pos_limits,
         weight=-10.0,
@@ -336,10 +388,17 @@ class RewardsCfg:
             "threshold": 1.0,
         },
     )
-    tracking_object_point_cloud = RewTerm(
-        func=mdp.point_cloud_distance_exp,
+    tracking_object_position = RewTerm(
+        func=mdp.object_position_error_exp,
+        weight=1.5,
+        params={"command_name": "motion", "std": 0.1},
+    )
+    # Box orientation: without it a box that turns 90 deg over in the grip and is put down on its side
+    # still counts as tracked (its center is only 1 cm lower), and chained carries then fail.
+    tracking_object_orientation = RewTerm(
+        func=mdp.object_orientation_error_exp,
         weight=1.0,
-        params={"command_name": "motion", "asset_name": "CarryCube"},
+        params={"command_name": "motion", "std": 0.5},
     )
 
 
@@ -371,7 +430,14 @@ class TerminationsCfg:
     )
     object_far = DoneTerm(
         func=mdp.object_far,
-        params={"command_name": "motion", "asset_name": "CarryCube", "threshold": 0.3},
+        params={"command_name": "motion", "threshold": 0.3},
+    )
+    # A lifted box normally pitches 20-40 deg in the two-wheel grip (more than the reference), so only
+    # end the episode near a full 90 deg turn-over: 1.4 rad (80 deg) caught 94% of boxes that were put
+    # down on their side and 1.4% of upright put-downs (model_39500, 72 training clips).
+    object_ori = DoneTerm(
+        func=mdp.object_ori_far,
+        params={"command_name": "motion", "threshold": 1.4},
     )
     task_success_5cm = DoneTerm(
         func=mdp.task_success,
@@ -436,7 +502,7 @@ class TrackingEnvCfgHOI(ManagerBasedRLEnvCfg):
         """Post initialization."""
         # general settings
         self.decimation = 4
-        self.episode_length_s = 10.0
+        self.episode_length_s = 25.0
         # simulation settings
         self.sim.dt = 0.005
         self.sim.render_interval = self.decimation
@@ -446,3 +512,7 @@ class TrackingEnvCfgHOI(ManagerBasedRLEnvCfg):
         self.viewer.eye = (1.5, 1.5, 1.5)
         self.viewer.origin_type = "asset_root"
         self.viewer.asset_name = "robot"
+        # wheel joint angles are zeroed in all joint-position observations (see mdp.WHEEL_JOINT_NAMES)
+        if mdp.wheel_pos_obs_masked():
+            for group in (self.observations.policy, self.observations.critic):
+                mdp.mask_wheel_pos_terms(group, future_joint_pos_func=mdp.future_joint_pos_rel_without_wheel)

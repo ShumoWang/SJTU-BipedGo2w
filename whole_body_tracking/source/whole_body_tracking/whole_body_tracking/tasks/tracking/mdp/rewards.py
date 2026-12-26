@@ -87,3 +87,33 @@ def feet_contact_time(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, thresh
     last_contact_time = contact_sensor.data.last_contact_time[:, sensor_cfg.body_ids]
     reward = torch.sum((last_contact_time < threshold) * first_air, dim=-1)
     return reward
+
+
+
+def torque_saturation(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
+    """Sum over joints of |computed - applied| torque: how far the PD demand exceeds the effort limit.
+
+    Zero whenever every selected joint is inside its effort limit, so normal effort (e.g. grip force)
+    is not penalized; only the part of the demand that gets clipped at the limit is. For implicit
+    actuators ``computed_torque`` is Isaac Lab's PD estimate and ``applied_torque`` its clipped value.
+    """
+    asset = env.scene[asset_cfg.name]
+    excess = asset.data.computed_torque[:, asset_cfg.joint_ids] - asset.data.applied_torque[:, asset_cfg.joint_ids]
+    return torch.sum(torch.abs(excess), dim=1)
+
+
+def torque_near_limit(
+    env: ManagerBasedRLEnv, ratio: float = 0.6, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+) -> torch.Tensor:
+    """Penalize applied torque above ``ratio`` of each joint's effort limit.
+
+    Per joint: ((|tau| - ratio * limit) / ((1 - ratio) * limit))^2, clamped at 0 below the threshold, so a
+    joint held exactly at its limit costs 1 and torque below ``ratio * limit`` costs nothing. Unlike
+    torque_saturation, this charges sustained output at the limit (Joule heating ~ tau^2), not only the
+    clipped over-command.
+    """
+    asset = env.scene[asset_cfg.name]
+    tau = asset.data.applied_torque[:, asset_cfg.joint_ids].abs()
+    limit = asset.data.joint_effort_limits[:, asset_cfg.joint_ids]
+    excess = (tau - ratio * limit).clamp(min=0.0) / ((1.0 - ratio) * limit).clamp(min=1e-6)
+    return torch.sum(excess.square(), dim=1)

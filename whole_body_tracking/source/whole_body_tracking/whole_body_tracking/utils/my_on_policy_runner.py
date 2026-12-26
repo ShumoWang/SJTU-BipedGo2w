@@ -10,6 +10,7 @@ from isaaclab_rl.rsl_rl import export_policy_as_onnx
 
 import wandb
 from whole_body_tracking.utils.exporter import attach_onnx_metadata, export_motion_policy_as_onnx
+from whole_body_tracking.tasks.tracking.hoi_mdp.friction import BoxFrictionCurriculum
 
 
 class MyOnPolicyRunner(OnPolicyRunner):
@@ -70,6 +71,11 @@ class ResidualMotionOnPolicyRunner(MotionOnPolicyRunner):
         for parameter in self.base_policy.parameters():
             parameter.requires_grad_(False)
         self.base_observation_dim = self._base_observation_dim()
+        self.box_friction_curriculum = None
+        event_manager = getattr(env.unwrapped, "event_manager", None)
+        term_name = BoxFrictionCurriculum.event_name
+        if event_manager is not None and term_name in event_manager.active_terms.get("reset", ()):
+            self.box_friction_curriculum = event_manager.get_term_cfg(term_name).func
 
     def _base_observation_dim(self) -> int:
         for name, parameter in self.base_policy.named_parameters():
@@ -107,10 +113,14 @@ class ResidualMotionOnPolicyRunner(MotionOnPolicyRunner):
             print(f"Synchronizing parameters for rank {self.gpu_global_rank}...")
             self.alg.broadcast_parameters()
         self.logger.init_logging_writer()
+        motion = self.env.unwrapped.command_manager.get_term("motion")
+        log_reference_sampling = getattr(motion, "log_reference_sampling", None)
 
         start_it = self.current_learning_iteration
         total_it = start_it + num_learning_iterations
         for it in range(start_it, total_it):
+            if self.box_friction_curriculum is not None:
+                self.box_friction_curriculum.set_iteration(it)
             start = time.time()
             with torch.inference_mode():
                 for _ in range(self.cfg["num_steps_per_env"]):
@@ -143,6 +153,11 @@ class ResidualMotionOnPolicyRunner(MotionOnPolicyRunner):
                 action_std=self.alg.get_policy().output_std,
                 rnd_weight=self.alg.rnd.weight if self.cfg["algorithm"]["rnd_cfg"] else None,
             )
+            if self.box_friction_curriculum is not None and self.logger.writer is not None:
+                self.box_friction_curriculum.log_metrics(self.logger.writer, it)
+            if log_reference_sampling is not None and self.logger.writer is not None:
+                if (it - start_it + 1) % 100 == 0 or it == total_it - 1:
+                    log_reference_sampling(self.logger.writer, it)
             if self.logger.writer is not None and it % self.cfg["save_interval"] == 0:
                 self.save(os.path.join(self.logger.log_dir, f"model_{it}.pt"))
 
